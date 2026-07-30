@@ -63,16 +63,19 @@
             g (with-meta-of (token-node (gensym))
                 (with-meta start-expr (assoc (meta start-expr) :clj-kondo.impl/generated true)))
             steps (map (fn [[t step]]
-                         (list-node [(token-node 'if)
-                                     ;; see analyzer/analyze-condition: a
-                                     ;; keyword test here is an intentional
-                                     ;; always-truthy marker
-                                     (assoc t :cond-arrow-test true)
-                                     (list-node
-                                      [(token-node thread-sym)
-                                       g
-                                       step])
-                                     g]))
+                         ;; the dispatch site counts cond-> pairs directly, so
+                         ;; these ifs must not be counted a second time
+                         (assoc (list-node [(token-node 'if)
+                                            ;; see analyzer/analyze-condition: a
+                                            ;; keyword test here is an intentional
+                                            ;; always-truthy marker
+                                            (assoc t :cond-arrow-test true)
+                                            (list-node
+                                             [(token-node thread-sym)
+                                              g
+                                              step])
+                                            g])
+                                :clj-kondo.impl/skip-complexity true))
                        (partition 2 clauses))
             ret (list-node [(token-node 'clojure.core/let)
                             (vector-node
@@ -104,9 +107,12 @@
          [(token-node 'clojure.core/let)
           (vector-node [g start-expr])
           (if (seq forms)
-            (list-node [(token-node 'clojure.core/when)
-                        (list-node [(token-node 'clojure.core/some?) g])
-                        (list-node (list* (token-node thread-sym) g forms))])
+            ;; one when wraps every step, so it cannot stand in for the
+            ;; per-step count: the dispatch site does that and this is skipped
+            (assoc (list-node [(token-node 'clojure.core/when)
+                               (list-node [(token-node 'clojure.core/some?) g])
+                               (list-node (list* (token-node thread-sym) g forms))])
+                   :clj-kondo.impl/skip-complexity true)
             g)])))))
 
 (defn expand-doto [_ctx expr]

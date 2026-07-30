@@ -21,6 +21,7 @@ configuration. For general configurations options, go [here](config.md).
     - [Constant condition](#constant-condition)
     - [Conflicting-alias](#conflicting-alias)
     - [Consistent-alias](#consistent-alias)
+    - [Cyclomatic complexity](#cyclomatic-complexity)
     - [Datalog syntax](#datalog-syntax)
     - [Deprecated var](#deprecated-var)
     - [Deprecated namespace](#deprecated-namespace)
@@ -365,6 +366,86 @@ will produce this warning:
 ``` clojure
 Inconsistent alias. Expected old-api instead of api.
 ```
+
+### Cyclomatic complexity
+
+*Keyword:* `:cyclomatic-complexity`.
+
+*Description:* warn when a function arity has more independent paths through it
+than you are prepared to allow. The score follows McCabe cyclomatic complexity:
+one, plus one for every decision point in the body. Each arity of a multi-arity
+function is scored separately, and a nested function is scored on its own rather
+than against the function enclosing it.
+
+The score is an approximation of the textbook metric, not an exact match for it.
+It is a lower bound: everything listed below is counted, and what is not counted
+is listed under *Limitations*. Pick a `:max-complexity` against the scores this
+linter actually reports rather than against a threshold borrowed from a tool that
+measures a stricter variant.
+
+*Default level:* `:off`.
+
+*Default max complexity:* `:max-complexity` is `10`. A function warns only when
+its score is greater than this, so a score of exactly 10 passes.
+
+These constructs add to the score:
+
+| Construct | Increment |
+|---|---|
+| `if`, `if-not`, `when`, `when-not` | +1 |
+| `if-let`, `if-some`, `when-let`, `when-some`, `when-first` | +1 |
+| `cond` | +1 per test/expression pair; a final `:else` or `true` test is free |
+| `condp` | +1 per clause, including `:>>` clauses; a trailing default is free |
+| `case` | +1 per test/expression pair; a trailing default is free, and a grouped constant `(a b c)` counts once |
+| `and`, `or` | +1 per operand after the first |
+| `cond->`, `cond->>` | +1 per test/step pair |
+| `some->`, `some->>` | +1 per threaded step |
+| `catch` | +1 per clause |
+
+Loop forms add nothing on their own. In a `loop`/`recur` the decision that ends
+the loop is an explicit conditional, so it is already counted where it appears.
+In `doseq`, `for`, `dotimes` and `while` the loop-control decision is implicit,
+and it is not counted at all.
+
+*Config:*
+
+``` clojure
+{:linters {:cyclomatic-complexity {:level :warning :max-complexity 3}}}
+```
+
+Given this function, which scores 5 (one, plus three non-`:else` `cond` tests,
+plus one `if`):
+
+``` clojure
+(defn process [x]
+  (cond
+    (nil? x) nil
+    (neg? x) (if (even? x) :neg-even :neg-odd)
+    (pos? x) :positive
+    :else :zero))
+```
+
+will produce this warning:
+
+``` clojure
+Cyclomatic complexity is 5, exceeds max of 3.
+```
+
+*Limitations:*
+
+- The implicit loop-control decision of `doseq`, `for`, `dotimes` and `while` is
+  not counted, where textbook McCabe would add one for each. Functions built
+  around these forms score lower here than under a strict reading of the metric.
+- The `:when` and `:while` modifiers of `for` and `doseq` are not counted.
+- Branching inside your own macros is not counted by default. To expose it, map
+  the macro to the core form it behaves like with
+  [`:lint-as`](config.md#lint-a-custom-macro-like-a-built-in-macro): a macro
+  linted as `clojure.core/if` contributes its branch like any other `if`. A
+  [`:macroexpand` hook](hooks.md) does not have this effect — the forms a hook
+  returns are marked as generated code, and generated branches are skipped so
+  that macros clj-kondo expands internally are not counted twice.
+- Only function bodies are measured. A conditional in a top-level form such as
+  `(def x (if ...))` is not scored.
 
 ### Datalog syntax
 

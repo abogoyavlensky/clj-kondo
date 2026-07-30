@@ -11,6 +11,12 @@ For a list of breaking changes, check [here](#breaking-changes).
 <!-- - [ ] github release (publish the draft manually) -->
 <!-- - [ ] bb script/release-everything.clj -> homebrew, clj-kondo pod, clj-kondo-bb, lein-clj-kondo, post-release bump -->
 
+## Unreleased
+
+### All updates
+
+- [#2809](https://github.com/clj-kondo/clj-kondo/issues/2809): NEW linter: `:cyclomatic-complexity`: warn when a function arity has more independent paths through it than `:max-complexity` allows. Scores McCabe cyclomatic complexity per arity, so each arity of a multi-arity function and each nested function is measured on its own. The score approximates the textbook metric from below — notably the implicit loop-control decision of `doseq`, `for`, `dotimes` and `while` is not counted — so pick a threshold against the scores it reports. Defaults to `:off`, with a `:max-complexity` of 10. See [docs](https://github.com/clj-kondo/clj-kondo/blob/master/doc/linters.md#cyclomatic-complexity).
+
 ## 2026.07.24
 
 ### Highlights

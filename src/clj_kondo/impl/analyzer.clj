@@ -785,6 +785,52 @@
     (update ctx :branch-count (fnil inc 0))
     ctx))
 
+(defn inc-complexity!
+  "Adds `n` (default 1) decision points to the enclosing fn arity's cyclomatic
+  complexity. No-op when the linter is off: `:complexity` is then absent from
+  ctx, so call sites cost a single map lookup. Sites whose `n` takes work to
+  compute must guard that work with `(when (:complexity ctx) ...)`."
+  ([ctx] (inc-complexity! ctx 1))
+  ([ctx n] (when-let [c (:complexity ctx)] (vswap! c + n))))
+
+(defn- cond-decision-count
+  "Decision points in a cond's arg list: one per test/expr pair, except a
+  final `:else` or `true` test, which never branches."
+  [children]
+  (let [pairs (quot (count children) 2)
+        last-test (when (pos? pairs) (nth children (- (* 2 pairs) 2)))]
+    (if (and last-test
+             (or (= :else (:k last-test)) (true? (:value last-test))))
+      (dec pairs)
+      pairs)))
+
+(defn- condp-decision-count
+  "Decision points in a condp's arg list: one per clause after the pred and
+  expr. A `:>>` clause spans three elements, a lone trailing element is the
+  default and does not branch."
+  [children]
+  (loop [args (drop 2 children) n 0]
+    (cond (empty? args) n
+          (empty? (rest args)) n
+          (= :>> (:k (second args))) (recur (drop 3 args) (inc n))
+          :else (recur (drop 2 args) (inc n)))))
+
+(defn count-call-decisions!
+  "Adds the decision points of a branching core call to the enclosing fn's
+  score. Lives outside analyze-known-call's dispatch so that hot method stays
+  under HotSpot's JIT size limit, see method-size-test."
+  [ctx expr children op]
+  (when (and (:complexity ctx) (not (:clj-kondo.impl/generated expr)))
+    (inc-complexity!
+     ctx (case op
+           cond (cond-decision-count children)
+           condp (condp-decision-count children)
+           ;; the first operand always evaluates, each one after it is a
+           ;; short-circuit branch
+           (and or some-> some->>) (max 0 (dec (count children)))
+           ;; one branch per test/step pair, the initial expr always runs
+           (cond-> cond->>) (quot (dec (count children)) 2)))))
+
 (defn ctx-with-param-infers
   "Makes `simple-params` visible for inference. The marks pin both counters
   at fn entry, a usage constrains only while each counter still equals its
@@ -810,6 +856,17 @@
         ctx (assoc ctx
                    :recur-arity arity
                    :top-level? false)
+        ;; each fn body gets its own counter, so a nested fn is scored
+        ;; independently and never inflates the fn enclosing it
+        complexity (when-not (identical? :off (-> ctx :config :linters
+                                                  :cyclomatic-complexity :level))
+                     (volatile! 0))
+        ;; dissoc, not cond->: with the linter off for this body only (a
+        ;; :config-in-call override, say) an inherited counter would score
+        ;; this fn's decisions against the fn enclosing it
+        ctx (if complexity
+              (assoc ctx :complexity complexity)
+              (dissoc ctx :complexity))
         ;; a nested fn may run conditionally or never: constraints on
         ;; enclosing params collect here, dormant until a call site proves
         ;; the fn invoked on the spine, see types/activate-pending!
@@ -892,6 +949,21 @@
                                          last-expr (types/expr->tag ctx last-expr))]
                            tag))]
             [parsed ret-tag]))
+        ;; the macro branch above hands back a lazy seq: force it, and the
+        ;; pre/post analysis, so every decision point has landed in the
+        ;; counter before it is read
+        parsed (if complexity (doall parsed) parsed)
+        analyze-pre-post (if complexity (doall analyze-pre-post) analyze-pre-post)
+        _ (when complexity
+            (let [score (inc @complexity)
+                  max-complexity (-> ctx :config :linters
+                                     :cyclomatic-complexity :max-complexity)]
+              (when (and max-complexity (> score max-complexity))
+                (findings/reg-finding!
+                 ctx (node->line (:filename ctx) body
+                                 :cyclomatic-complexity
+                                 (str "Cyclomatic complexity is " score
+                                      ", exceeds max of " max-complexity "."))))))
         arg-tags (if param-infer
                    (types/merge-inferred-arg-tags simple-params param-infer arg-tags)
                    arg-tags)]
@@ -1099,6 +1171,9 @@
 (defn analyze-case [ctx expr]
   (let [children (rest (:children expr))
         matched-val (first children)]
+    (when (and (:complexity ctx) (not (:clj-kondo.impl/generated expr)))
+      ;; test/expr pairs; quot drops the odd trailing default, which never branches
+      (inc-complexity! ctx (quot (count (rest children)) 2)))
     (analyze-expression** ctx matched-val)
     ;; branches are conditionally evaluated, so no param inference
     (let [ctx (in-branch-ctx ctx)
@@ -1494,6 +1569,9 @@
         bv (first children)
         vec? (when bv (= :vector (tag bv)))]
     (when vec?
+      (when-not (or (:clj-kondo.impl/generated expr)
+                    (:clj-kondo.impl/skip-complexity expr))
+        (inc-complexity! ctx))
       (let [if? (one-of call [if-let if-some])
             condition (-> bv :children second)
             body-exprs (next children)
@@ -2168,6 +2246,8 @@
                                  :defined-by->lint-as defined-by->lint-as)))))
 
 (defn analyze-catch [ctx expr]
+  (when-not (:clj-kondo.impl/generated expr)
+    (inc-complexity! ctx))
   (let [ctx (update ctx :callstack conj [nil 'catch])
         [class-expr binding-expr & exprs] (next (:children expr))
         _ (analyze-expression** ctx class-expr) ;; analyze usage for unused import linter
@@ -2574,6 +2654,9 @@
           [then else] clauses
           narrowing (when-not (linter-disabled? ctx :type-mismatch)
                       (narrowing-from-condition ctx condition))]
+      (when-not (or (:clj-kondo.impl/generated expr)
+                    (:clj-kondo.impl/skip-complexity expr))
+        (inc-complexity! ctx))
       (analyze-condition ctx condition (not (or lint-as? (:clj-kondo.impl/generated expr))))
       (let [branch-ctx (in-branch-ctx ctx)]
         (if narrowing
@@ -2586,6 +2669,9 @@
   "Analyzes if-not macro"
   [ctx expr lint-as?]
   (let [[condition & clauses] (rest (:children expr))]
+    (when-not (or (:clj-kondo.impl/generated expr)
+                  (:clj-kondo.impl/skip-complexity expr))
+      (inc-complexity! ctx))
     (analyze-condition ctx condition (not (or lint-as? (:clj-kondo.impl/generated expr))))
     (analyze-children (in-branch-ctx ctx)
                       clauses false)))
@@ -2656,6 +2742,9 @@
         narrowing (when (and (= 'when op)
                              (not (linter-disabled? ctx :type-mismatch)))
                     (narrowing-from-condition ctx condition))]
+    (when-not (or (:clj-kondo.impl/generated expr)
+                  (:clj-kondo.impl/skip-complexity expr))
+      (inc-complexity! ctx))
     ;; analyze-condition marks the condition node with :condition true, which
     ;; analyze-do / unused-value consult to avoid treating the test as an
     ;; implicit-do body of when/when-not.
@@ -3410,9 +3499,10 @@
     ->>
     (analyze-expression** ctx (macroexpand/expand->> ctx expr))
     (some-> some->>)
-    (analyze-expression** ctx (macroexpand/expand-some->
-                               ctx expr
-                               resolved-as-name))
+    (do (count-call-decisions! ctx expr children 'some->)
+        (analyze-expression** ctx (macroexpand/expand-some->
+                                   ctx expr
+                                   resolved-as-name)))
     doto
     (analyze-expression** ctx (macroexpand/expand-doto ctx expr))
     reify (analyze-reify ctx expr defined-by defined-by->lint-as)
@@ -3432,9 +3522,10 @@
     (amap)
     (analyze-amap ctx expr)
     (cond-> cond->>)
-    (analyze-expression** ctx (macroexpand/expand-cond->
-                               ctx expr
-                               resolved-as-name))
+    (do (count-call-decisions! ctx expr children 'cond->)
+        (analyze-expression** ctx (macroexpand/expand-cond->
+                                   ctx expr
+                                   resolved-as-name)))
     (let let*)
     (analyze-let ctx expr)
     (for doseq dotimes with-open with-local-vars)
@@ -3487,13 +3578,15 @@
     ;; condp pred and dispatch expr always evaluate,
     ;; everything after is conditional
     (cond and or)
-    (concat (analyze-children ctx (take 1 children) false)
-            (analyze-children (in-branch-ctx ctx)
-                              (rest children) false))
+    (do (count-call-decisions! ctx expr children resolved-as-clojure-var-name)
+        (concat (analyze-children ctx (take 1 children) false)
+                (analyze-children (in-branch-ctx ctx)
+                                  (rest children) false)))
     condp
-    (concat (analyze-children ctx (take 2 children) false)
-            (analyze-children (in-branch-ctx ctx)
-                              (drop 2 children) false))
+    (do (count-call-decisions! ctx expr children 'condp)
+        (concat (analyze-children ctx (take 2 children) false)
+                (analyze-children (in-branch-ctx ctx)
+                                  (drop 2 children) false)))
     (map mapv filter filterv remove reduce
          every? not-every? some not-any? mapcat iterate
          max-key min-key group-by partition-by map-indexed

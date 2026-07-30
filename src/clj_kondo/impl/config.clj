@@ -165,6 +165,8 @@
                                          :exclude #{#_clojure.string}}
               :line-length {:level :warning
                             :max-line-length nil}
+              :cyclomatic-complexity {:level :off
+                                      :max-complexity 10}
               :unused-value {:level :warning}
               :dynamic-var-not-earmuffed {:level :off}
               :earmuffed-var-not-dynamic {:level :warning}
